@@ -3,6 +3,11 @@ if (typeof mmptData !== 'undefined' && typeof window.mmptData === 'undefined') {
   window.mmptData = mmptData;
 }
 
+function mmptRestUrl(endpoint) {
+  const base = window.mmptData?.restBase;
+  return base ? base + endpoint : '/wp-json/mmpt/v1/' + endpoint;
+}
+
 // ── STATE ──────────────────────────────────────────────────────────────────
 let calcState = {
   sex: null,
@@ -29,15 +34,19 @@ const CIRCUMFERENCE = 2 * Math.PI * 65; // ~408.4
 // ── AUTH & PROFILE (server-side via window.mmptData) ────────────────────────
 
 async function saveProfile(data) {
-  if (!window.mmptData?.nonce) return;
+  if (!window.mmptData?.nonce) return false;
   try {
-    const r = await fetch('/wp-json/mmpt/v1/profile', {
+    const r = await fetch(mmptRestUrl('profile'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-WP-Nonce': window.mmptData.nonce },
       body: JSON.stringify(data),
     });
-    if (r.ok) window.mmptData.profile = data;
-  } catch (_) {} // app still works locally if save fails
+    if (!r.ok) return false;
+    window.mmptData.profile = data;
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 function saveMealPlanToProfile() {
@@ -124,7 +133,7 @@ function loadProfileIntoApp(profile) {
   }
 }
 
-function saveProfileFromSettings() {
+async function saveProfileFromSettings() {
   const user = window.mmptData?.user;
   if (!user) return;
   const totalCal = parseInt(document.getElementById('settings-profile-cal').value, 10) || 0;
@@ -142,7 +151,10 @@ function saveProfileFromSettings() {
   const profile = window.mmptData?.profile || {};
   const planCopy = {};
   DAYS.forEach(d => { planCopy[d] = {}; MEAL_TYPES.forEach(mt => { planCopy[d][mt] = (mealPlan[d][mt] || []).slice(); }); });
-  saveProfile({ ...profile, totalCal: macroState.totalCal, protein: macroState.protein, carbs: macroState.carbs, fats: macroState.fats, mealPlan: planCopy });
+  const saved = await saveProfile({ ...profile, totalCal: macroState.totalCal, protein: macroState.protein, carbs: macroState.carbs, fats: macroState.fats, mealPlan: planCopy });
+  if (!saved) {
+    alert('Could not save your profile. Please try again.');
+  }
   const planGoal = document.getElementById('plan-cal-goal');
   if (planGoal && typeof initPlanTab === 'function') initPlanTab();
   closeSettings();
@@ -414,21 +426,24 @@ function updateRing() {
 }
 
 // ── SAVE ───────────────────────────────────────────────────────────────────
-function saveMacros() {
+async function saveMacros() {
   const totalPct = macroState.protein.pct + macroState.carbs.pct + macroState.fats.pct;
   if (totalPct !== 100) {
     alert('Your macro percentages add up to ' + totalPct + '%. Please adjust them to equal 100% before saving.');
     return;
   }
   const user = window.mmptData?.user || null;
+  let saved = true;
   if (user) {
     const profile = window.mmptData?.profile || {};
     const planCopy = {};
     DAYS.forEach(d => { planCopy[d] = {}; MEAL_TYPES.forEach(mt => { planCopy[d][mt] = (mealPlan[d][mt] || []).slice(); }); });
-    saveProfile({ ...profile, totalCal: macroState.totalCal, protein: macroState.protein, carbs: macroState.carbs, fats: macroState.fats, mealPlan: planCopy });
+    saved = await saveProfile({ ...profile, totalCal: macroState.totalCal, protein: macroState.protein, carbs: macroState.carbs, fats: macroState.fats, mealPlan: planCopy });
   }
   const banner = document.getElementById('saved-banner');
-  banner.textContent = user ? '✅ Macros saved to your profile!' : '✅ Macros saved. Log in to save to your profile.';
+  banner.textContent = user
+    ? (saved ? '✅ Macros saved to your profile!' : '⚠️ Could not save your profile. Please try again.')
+    : '✅ Macros saved. Log in to save to your profile.';
   banner.classList.add('show');
   setTimeout(() => banner.classList.remove('show'), 3000);
 }
@@ -1182,6 +1197,7 @@ function showAuthScreen(screen) {
   });
   document.getElementById('auth-error').style.display = 'none';
   document.getElementById('auth-success').style.display = 'none';
+  if (screen === 'reset') return;
 
   const siteKey = window.mmptData?.turnstileSiteKey;
   if (!siteKey) return;
@@ -1226,7 +1242,7 @@ async function doAuthLogin() {
   _authBusy('auth-login-btn', true);
   document.getElementById('auth-error').style.display = 'none';
   try {
-    const r = await fetch('/wp-json/mmpt/v1/login', {
+    const r = await fetch(mmptRestUrl('login'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',
@@ -1250,7 +1266,7 @@ async function doAuthRegister() {
   _authBusy('auth-reg-btn', true);
   document.getElementById('auth-error').style.display = 'none';
   try {
-    const r = await fetch('/wp-json/mmpt/v1/register', {
+    const r = await fetch(mmptRestUrl('register'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',
@@ -1272,7 +1288,7 @@ async function doAuthForgot() {
   _authBusy('auth-forgot-btn', true);
   document.getElementById('auth-error').style.display = 'none';
   try {
-    const r = await fetch('/wp-json/mmpt/v1/forgot-password', {
+    const r = await fetch(mmptRestUrl('forgot-password'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, turnstileToken: window._tsToken_forgot || '', appUrl: window.location.href.split('?')[0] }),
@@ -1292,7 +1308,7 @@ async function doAuthReset() {
   _authBusy('auth-reset-btn', true);
   document.getElementById('auth-error').style.display = 'none';
   try {
-    const r = await fetch('/wp-json/mmpt/v1/reset-password', {
+    const r = await fetch(mmptRestUrl('reset-password'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',

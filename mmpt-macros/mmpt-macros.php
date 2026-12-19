@@ -13,8 +13,6 @@ defined( 'ABSPATH' ) || exit;
 // ── ACTIVATION ───────────────────────────────────────────────────────────────
 
 register_activation_hook( __FILE__, function () {
-	// Allow users to register (required for sign-up flow)
-	update_option( 'users_can_register', 1 );
 	// Default role for new users is Subscriber (no admin access)
 	update_option( 'default_role', 'subscriber' );
 } );
@@ -81,7 +79,8 @@ function mmpt_settings_page() {
  */
 function mmpt_turnstile_widget() {
 	$site_key = get_option( 'mmpt_turnstile_site_key', '' );
-	if ( ! $site_key ) {
+	$secret_key = get_option( 'mmpt_turnstile_secret_key', '' );
+	if ( ! $site_key || ! $secret_key ) {
 		return;
 	}
 	echo '<div class="cf-turnstile" data-sitekey="' . esc_attr( $site_key ) . '" style="margin:12px 0;"></div>';
@@ -103,9 +102,10 @@ function mmpt_enqueue_turnstile_js() {
  * @return bool
  */
 function mmpt_verify_turnstile( string $token ): bool {
+	$site   = get_option( 'mmpt_turnstile_site_key', '' );
 	$secret = get_option( 'mmpt_turnstile_secret_key', '' );
-	if ( ! $secret ) {
-		return true; // No secret configured — pass through.
+	if ( ! $site || ! $secret ) {
+		return false;
 	}
 	if ( ! $token ) {
 		return false;
@@ -158,8 +158,13 @@ add_action( 'register_form', 'mmpt_turnstile_widget' );
 // Password reset is already secured by requiring access to the user's email inbox.
 
 add_filter( 'wp_authenticate_user', function ( $user ) {
-	if ( ! get_option( 'mmpt_turnstile_site_key', '' ) ) {
+	if ( defined( 'REST_REQUEST' ) && REST_REQUEST ) {
 		return $user;
+	}
+	$site_key = get_option( 'mmpt_turnstile_site_key', '' );
+	$secret_key = get_option( 'mmpt_turnstile_secret_key', '' );
+	if ( ! $site_key || ! $secret_key ) {
+		return new WP_Error( 'turnstile_not_configured', __( 'Authentication is unavailable until anti-bot verification is configured.', 'mmpt-macros' ) );
 	}
 	if ( is_wp_error( $user ) ) {
 		return $user;
@@ -172,7 +177,13 @@ add_filter( 'wp_authenticate_user', function ( $user ) {
 }, 10, 1 );
 
 add_filter( 'registration_errors', function ( WP_Error $errors ) {
-	if ( ! get_option( 'mmpt_turnstile_site_key', '' ) ) {
+	if ( defined( 'REST_REQUEST' ) && REST_REQUEST ) {
+		return $errors;
+	}
+	$site_key = get_option( 'mmpt_turnstile_site_key', '' );
+	$secret_key = get_option( 'mmpt_turnstile_secret_key', '' );
+	if ( ! $site_key || ! $secret_key ) {
+		$errors->add( 'turnstile_not_configured', __( 'Registration is unavailable until anti-bot verification is configured.', 'mmpt-macros' ) );
 		return $errors;
 	}
 	$token = sanitize_text_field( $_POST['cf-turnstile-response'] ?? '' );
@@ -228,6 +239,19 @@ add_action( 'rest_api_init', function () {
 			'args'                => mmpt_profile_args(),
 		],
 	] );
+	register_rest_route( 'mmpt/v1', '/profile/chef', [
+		[
+			'methods'             => WP_REST_Server::READABLE,
+			'callback'            => 'mmpt_get_chef_profile',
+			'permission_callback' => 'is_user_logged_in',
+		],
+		[
+			'methods'             => WP_REST_Server::CREATABLE,
+			'callback'            => 'mmpt_save_chef_profile',
+			'permission_callback' => 'is_user_logged_in',
+			'args'                => mmpt_profile_args(),
+		],
+	] );
 } );
 
 // ── LOGIN ENDPOINT ───────────────────────────────────────────────────────────
@@ -250,23 +274,40 @@ function mmpt_rest_login( WP_REST_Request $request ) {
 		return new WP_Error( 'turnstile_failed', 'Anti-bot check failed. Please try again.', [ 'status' => 403 ] );
 	}
 
-	// Look up user locally and verify password directly.
-	// wp_signon() is intercepted by WordPress.com/Jetpack on hosted plans,
-	// so we verify credentials manually and set the cookie ourselves.
+	if ( ! mmpt_check_rate_limit( 'login_email_' . md5( $email ), 10, 900 ) ) {
+		return new WP_Error( 'rate_limited', 'Too many login attempts for this account. Please wait 15 minutes and try again.', [ 'status' => 429 ] );
+	}
+
 	$user = get_user_by( 'email', $email );
-	if ( ! $user || ! wp_check_password( $password, $user->user_pass, $user->ID ) ) {
-		// Generic message — don't reveal whether the email exists
+	if ( ! $user ) {
 		return new WP_Error( 'invalid_credentials', 'Incorrect email or password.', [ 'status' => 401 ] );
 	}
 
-	wp_set_auth_cookie( $user->ID, true, is_ssl() );
+	$authenticated = wp_signon(
+		[
+			'user_login'    => $user->user_login,
+			'user_password' => $password,
+			'remember'      => true,
+		],
+		is_ssl()
+	);
+
+	if ( is_wp_error( $authenticated ) ) {
+		return new WP_Error( 'invalid_credentials', 'Incorrect email or password.', [ 'status' => 401 ] );
+	}
+
 	mmpt_clear_rate_limit( 'login' );
+	mmpt_clear_rate_limit( 'login_email_' . md5( $email ) );
 	return rest_ensure_response( [ 'success' => true ] );
 }
 
 // ── REGISTER ENDPOINT ────────────────────────────────────────────────────────
 
 function mmpt_rest_register( WP_REST_Request $request ) {
+	if ( ! get_option( 'users_can_register', 0 ) ) {
+		return new WP_Error( 'registration_disabled', 'Registration is disabled.', [ 'status' => 403 ] );
+	}
+
 	// Rate limit: 5 registrations per hour per IP
 	if ( ! mmpt_check_rate_limit( 'register', 5, 3600 ) ) {
 		return new WP_Error( 'rate_limited', 'Too many sign-up attempts. Please try again later.', [ 'status' => 429 ] );
@@ -304,11 +345,17 @@ function mmpt_rest_register( WP_REST_Request $request ) {
 		$username = $username_base . $suffix++;
 	}
 
-	$user_id = wp_create_user( $username, $password, $email );
+	$user_id = register_new_user( $username, $email );
 
 	if ( is_wp_error( $user_id ) ) {
-		return new WP_Error( 'registration_failed', 'Could not create account. Please try again.', [ 'status' => 500 ] );
+		return new WP_Error(
+			$user_id->get_error_code(),
+			$user_id->get_error_message() ?: 'Could not create account.',
+			[ 'status' => 400 ]
+		);
 	}
+
+	wp_set_password( $password, $user_id );
 
 	// Ensure Subscriber role (no admin access)
 	$user = new WP_User( $user_id );
@@ -342,21 +389,27 @@ function mmpt_rest_forgot_password( WP_REST_Request $request ) {
 	// Always return success — never reveal whether an email is registered
 	$user = get_user_by( 'email', $email );
 	if ( $user ) {
-		// Generate a secure random token, store its hash in user meta (expires in 1 hour)
-		$raw_token = bin2hex( random_bytes( 32 ) );
-		update_user_meta( $user->ID, 'mmpt_reset_token',  hash( 'sha256', $raw_token ) );
-		update_user_meta( $user->ID, 'mmpt_reset_expiry', time() + 3600 );
+		$reset_key = get_password_reset_key( $user );
+		if ( is_wp_error( $reset_key ) ) {
+			return rest_ensure_response( [
+				'success' => true,
+				'message' => "If that email is registered, you'll receive a password reset link shortly.",
+			] );
+		}
 
-		// Build reset URL pointing back to the app page — no WordPress login page involved
-		$app_url    = sanitize_url( $request->get_param( 'appUrl' ) ?? '' );
-		$app_host   = $app_url ? parse_url( $app_url, PHP_URL_HOST ) : '';
-		$site_host  = parse_url( home_url(), PHP_URL_HOST );
-		// Only allow URLs on the same domain
-		if ( ! $app_url || $app_host !== $site_host ) {
-			$app_url = home_url( '/meal-prep-app' );
+		$app_url = sanitize_url( $request->get_param( 'appUrl' ) ?? '' );
+		$app_parts = $app_url ? wp_parse_url( $app_url ) : [];
+		$site_parts = wp_parse_url( home_url() );
+		$valid_app_url = $app_url
+			&& isset( $app_parts['scheme'], $app_parts['host'] )
+			&& 'https' === $app_parts['scheme']
+			&& isset( $site_parts['host'] )
+			&& hash_equals( strtolower( $site_parts['host'] ), strtolower( $app_parts['host'] ) );
+		if ( ! $valid_app_url ) {
+			$app_url = home_url( '/meal-prep-app', 'https' );
 		}
 		$reset_url = add_query_arg( [
-			'mmpt_reset' => rawurlencode( $raw_token ),
+			'mmpt_reset' => rawurlencode( $reset_key ),
 			'mmpt_login' => rawurlencode( $user->user_login ),
 		], $app_url );
 
@@ -398,21 +451,13 @@ function mmpt_rest_reset_password( WP_REST_Request $request ) {
 		return new WP_Error( 'invalid_key', 'This reset link is invalid or has expired.', [ 'status' => 400 ] );
 	}
 
-	$stored_hash = get_user_meta( $user->ID, 'mmpt_reset_token',  true );
-	$expiry      = get_user_meta( $user->ID, 'mmpt_reset_expiry', true );
-
-	if ( ! $stored_hash || ! $expiry
-		|| time() > (int) $expiry
-		|| ! hash_equals( $stored_hash, hash( 'sha256', $raw_token ) ) ) {
+	$check = check_password_reset_key( $raw_token, $login );
+	if ( is_wp_error( $check ) ) {
 		return new WP_Error( 'invalid_key', 'This reset link is invalid or has expired.', [ 'status' => 400 ] );
 	}
 
-	// Set the new password and clear the token
-	wp_set_password( $password, $user->ID );
-	delete_user_meta( $user->ID, 'mmpt_reset_token' );
-	delete_user_meta( $user->ID, 'mmpt_reset_expiry' );
-
-	// Log the user in directly (same approach as registration)
+	reset_password( $user, $password );
+	wp_set_current_user( $user->ID );
 	wp_set_auth_cookie( $user->ID, true, is_ssl() );
 
 	return rest_ensure_response( [ 'success' => true ] );
@@ -433,7 +478,32 @@ function mmpt_save_profile( WP_REST_Request $request ) {
 		return $sanitized;
 	}
 
-	update_user_meta( get_current_user_id(), 'mmpt_profile', $sanitized );
+	$current = get_user_meta( get_current_user_id(), 'mmpt_profile', true );
+	if ( $current !== $sanitized
+		&& ! update_user_meta( get_current_user_id(), 'mmpt_profile', $sanitized ) ) {
+		return new WP_Error( 'profile_save_failed', 'Could not save profile data.', [ 'status' => 500 ] );
+	}
+	return rest_ensure_response( $sanitized );
+}
+
+function mmpt_get_chef_profile(): WP_REST_Response {
+	$data = get_user_meta( get_current_user_id(), 'mmpt_chef_profile', true );
+	return rest_ensure_response( $data ?: (object) [] );
+}
+
+function mmpt_save_chef_profile( WP_REST_Request $request ) {
+	$params    = $request->get_json_params();
+	$sanitized = mmpt_sanitize_profile( $params );
+
+	if ( is_wp_error( $sanitized ) ) {
+		return $sanitized;
+	}
+
+	$current = get_user_meta( get_current_user_id(), 'mmpt_chef_profile', true );
+	if ( $current !== $sanitized
+		&& ! update_user_meta( get_current_user_id(), 'mmpt_chef_profile', $sanitized ) ) {
+		return new WP_Error( 'chef_profile_save_failed', 'Could not save chef profile data.', [ 'status' => 500 ] );
+	}
 	return rest_ensure_response( $sanitized );
 }
 
@@ -542,11 +612,13 @@ function mmpt_macro_app_shortcode(): string {
 			'profile'   => $profile ?: (object) [],
 			'nonce'     => $nonce,
 			'logoutUrl' => $logout_url,
+			'restBase'  => rest_url( 'mmpt/v1/' ),
 		];
 	} else {
 		$mmpt_data = [
 			'user'             => null,
 			'turnstileSiteKey' => get_option( 'mmpt_turnstile_site_key', '' ),
+			'restBase'         => rest_url( 'mmpt/v1/' ),
 		];
 	}
 
@@ -614,11 +686,13 @@ function mmpt_macro_app_lifetime_shortcode(): string {
 			'profile'   => $profile ?: (object) [],
 			'nonce'     => $nonce,
 			'logoutUrl' => $logout_url,
+			'restBase'  => rest_url( 'mmpt/v1/' ),
 		];
 	} else {
 		$mmpt_data = [
 			'user'             => null,
 			'turnstileSiteKey' => get_option( 'mmpt_turnstile_site_key', '' ),
+			'restBase'         => rest_url( 'mmpt/v1/' ),
 		];
 	}
 
@@ -675,11 +749,13 @@ function mmpt_chef_app_shortcode(): string {
 			'profile'   => $profile ?: (object) [],
 			'nonce'     => $nonce,
 			'logoutUrl' => $logout_url,
+			'restBase'  => rest_url( 'mmpt/v1/' ),
 		];
 	} else {
 		$mmpt_data = [
 			'user'             => null,
 			'turnstileSiteKey' => get_option( 'mmpt_turnstile_site_key', '' ),
+			'restBase'         => rest_url( 'mmpt/v1/' ),
 		];
 	}
 
