@@ -1,0 +1,25 @@
+/* Standalone web app: desktop layout.
+   Phones and tablets keep the plugin's own layout (bottom tab bar).
+   From 1024px wide, the tabs move to a sidebar and the content gets wider. */
+@media (min-width: 1024px) {
+  body { padding-bottom: 32px; }
+  .app-header { max-width: none; border-left: none; border-right: none; padding: 18px 32px; }
+  .bottom-nav {
+    top: 96px; bottom: auto; left: 32px; right: auto; transform: none;
+    width: 200px; flex-direction: column; gap: 4px; padding: 10px;
+    border: 1px solid var(--border); border-radius: 16px;
+  }
+  .nav-tab {
+    flex: none; flex-direction: row; justify-content: flex-start; gap: 12px;
+    padding: 12px 14px; border-radius: 10px; font-size: 12px; text-align: left;
+  }
+  .nav-tab.active { background: var(--cream); }
+  .nav-tab .nav-icon { font-size: 20px; }
+  .main-content { max-width: 1132px; margin: 0 0 0 264px; padding: 0 32px 0 0; }
+  .calc-card, .macro-split-card { max-width: 640px; }
+  .recipes-grid-mobile { grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .recipes-grid-mobile.list-view { grid-template-columns: repeat(2, 1fr); }
+}
+@media (min-width: 1280px) {
+  .recipes-grid-mobile { grid-template-columns: repeat(4, 1fr); }
+}
