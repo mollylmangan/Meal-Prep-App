@@ -164,7 +164,9 @@ add_filter( 'wp_authenticate_user', function ( $user ) {
 	$site_key = get_option( 'mmpt_turnstile_site_key', '' );
 	$secret_key = get_option( 'mmpt_turnstile_secret_key', '' );
 	if ( ! $site_key || ! $secret_key ) {
-		return new WP_Error( 'turnstile_not_configured', __( 'Authentication is unavailable until anti-bot verification is configured.', 'mmpt-macros' ) );
+		// Not configured: leave wp-login.php as stock WordPress so admins are
+		// never locked out. The app's own REST endpoints still fail closed.
+		return $user;
 	}
 	if ( is_wp_error( $user ) ) {
 		return $user;
@@ -183,8 +185,7 @@ add_filter( 'registration_errors', function ( WP_Error $errors ) {
 	$site_key = get_option( 'mmpt_turnstile_site_key', '' );
 	$secret_key = get_option( 'mmpt_turnstile_secret_key', '' );
 	if ( ! $site_key || ! $secret_key ) {
-		$errors->add( 'turnstile_not_configured', __( 'Registration is unavailable until anti-bot verification is configured.', 'mmpt-macros' ) );
-		return $errors;
+		return $errors; // Not configured: stock WordPress behavior on wp-login.php.
 	}
 	$token = sanitize_text_field( $_POST['cf-turnstile-response'] ?? '' );
 	if ( ! mmpt_verify_turnstile( $token ) ) {
@@ -305,7 +306,7 @@ function mmpt_rest_login( WP_REST_Request $request ) {
 
 function mmpt_rest_register( WP_REST_Request $request ) {
 	if ( ! get_option( 'users_can_register', 0 ) ) {
-		return new WP_Error( 'registration_disabled', 'Registration is disabled.', [ 'status' => 403 ] );
+		return new WP_Error( 'registration_disabled', 'Sign-ups are turned off on this site.', [ 'status' => 403 ] );
 	}
 
 	// Rate limit: 5 registrations per hour per IP
@@ -350,7 +351,7 @@ function mmpt_rest_register( WP_REST_Request $request ) {
 	if ( is_wp_error( $user_id ) ) {
 		return new WP_Error(
 			$user_id->get_error_code(),
-			$user_id->get_error_message() ?: 'Could not create account.',
+			trim( preg_replace( '/^Error:\s*/i', '', wp_strip_all_tags( $user_id->get_error_message() ) ) ) ?: 'Could not create account.',
 			[ 'status' => 400 ]
 		);
 	}
@@ -456,9 +457,19 @@ function mmpt_rest_reset_password( WP_REST_Request $request ) {
 		return new WP_Error( 'invalid_key', 'This reset link is invalid or has expired.', [ 'status' => 400 ] );
 	}
 
+	// Same hook wp-login.php runs, so password-policy plugins can reject it.
+	$errors = new WP_Error();
+	do_action( 'validate_password_reset', $errors, $user );
+	if ( $errors->has_errors() ) {
+		return new WP_Error(
+			'password_rejected',
+			trim( preg_replace( '/^Error:\s*/i', '', wp_strip_all_tags( $errors->get_error_message() ) ) ),
+			[ 'status' => 400 ]
+		);
+	}
+
 	reset_password( $user, $password );
-	wp_set_current_user( $user->ID );
-	wp_set_auth_cookie( $user->ID, true, is_ssl() );
+	// No auto-login: the user signs in normally, so 2FA and login hooks apply.
 
 	return rest_ensure_response( [ 'success' => true ] );
 }

@@ -27,3 +27,17 @@ were implemented and pushed to the `main` branch.
 - JavaScript syntax checks passed for both app bundles.
 - Git whitespace checks passed.
 - The plugin changes were reviewed for WordPress authentication and reset flows.
+
+## Follow-up review (Claude)
+
+- wp-login.php no longer locks every user, including admins, out when the
+  Turnstile keys are missing. It falls back to stock WordPress there; the app's
+  own login, sign-up and forgot-password endpoints still fail closed.
+- Password reset now runs the `validate_password_reset` hook (password-policy
+  plugins) and no longer logs the user in automatically, so 2FA applies. The app
+  shows the login screen with a "password updated" message instead.
+- Meal-plan saves now warn once when they fail, like macro and settings saves.
+- WordPress error text from sign-up and reset is shown without `<strong>Error:</strong>` markup.
+- Before deploying: add the Turnstile site and secret keys (or app login,
+  sign-up and reset requests are refused), and turn on Settings > General >
+  "Anyone can register" if the app should allow sign-ups.

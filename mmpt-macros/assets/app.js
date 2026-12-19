@@ -55,7 +55,14 @@ function saveMealPlanToProfile() {
   const profile = window.mmptData?.profile || {};
   const planCopy = {};
   DAYS.forEach(d => { planCopy[d] = {}; MEAL_TYPES.forEach(mt => { planCopy[d][mt] = (mealPlan[d][mt] || []).slice(); }); });
-  saveProfile({ ...profile, mealPlan: planCopy });
+  saveProfile({ ...profile, mealPlan: planCopy }).then(saved => {
+    if (!saved && !window._mmptPlanSaveWarned) {
+      window._mmptPlanSaveWarned = true;
+      alert('Could not save your meal plan to your profile. Your changes are only on this screen for now.');
+    } else if (saved) {
+      window._mmptPlanSaveWarned = false;
+    }
+  });
 }
 
 function openSettings() {
@@ -1315,8 +1322,11 @@ async function doAuthReset() {
       body: JSON.stringify({ key, login, password }),
     });
     if (r.ok) {
-      // Strip the reset params from the URL, then reload (user is now logged in)
-      window.location.href = window.location.pathname;
+      // Strip the reset params from the URL, then ask the user to sign in.
+      window.history.replaceState(null, '', window.location.pathname);
+      _authBusy('auth-reset-btn', false);
+      showAuthScreen('login');
+      _authOk('Your password was updated. Please log in.');
       return;
     }
     const d = await r.json();
